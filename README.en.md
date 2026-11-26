@@ -10,7 +10,7 @@ A lightweight floating **AI quota ring widget for Linux**. Displays remaining qu
 - Independently customizable pill/card opacity, low-quota warning, always-on-top toggle.
 - Selectable refresh interval (30–600 seconds) and last-known-good offline cache.
 - Multiple-monitor positioning; XWayland-based rendering on GNOME Wayland.
-- Codex JSON usage parsing; Antigravity CLI text parsing (upstream format may change).
+- Codex JSON usage parsing; Antigravity CLI text parsing with direct `agy -p /usage --output-format json` fallback.
 - Installer preserves all existing CodexBar settings, accounts and other enabled providers.
 
 ## Requirements
@@ -25,7 +25,7 @@ cd quota-pill
 ./install.sh
 ```
 
-The installer uses APT for missing GTK dependencies. If CodexBar CLI is missing, it downloads an official GitHub release archive **with SHA-256 verification**, without executing third-party installers. It installs QuotaPill only into your home directory and enables login autostart by default. Use `--no-autostart` or `--no-start` to change this.
+The installer uses APT for missing GTK dependencies. If CodexBar CLI is missing, it downloads an official GitHub release archive **with SHA-256 verification**, without executing third-party installers. It installs QuotaPill only into your home directory and enables login autostart by default. Use `--no-autostart`, `--no-start`, or `--update-cli` to change this.
 
 First ensure the upstream CLI can access your signed-in providers:
 
@@ -33,6 +33,8 @@ First ensure the upstream CLI can access your signed-in providers:
 codexbar usage --provider codex --format json
 codexbar usage --provider antigravity --no-color
 ```
+
+If Antigravity 2.34+ desktop falls back to `Plan: Offline` (`CSRF token not found`), install the official `agy` CLI (`curl -fsSL https://antigravity.google/cli/install.sh | bash`) and run `./install.sh --update-cli` to upgrade CodexBar CLI.
 
 Run `~/.local/bin/quota-pill`, hover for details, left-click and drag to move, or right-click for settings. The ring reports **remaining** quota; `--` means missing/unavailable data, not zero.
 

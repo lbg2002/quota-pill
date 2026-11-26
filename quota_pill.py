@@ -70,7 +70,7 @@ DEFAULT_CONFIG = {
     "tip_opacity": 0.94,
     "time_format": "relative", # "relative" (4h 30m) | "abs_hm" (02:30) | "abs_smart" (跨天带日期)
     "interval": 60,
-    "timeout": 15,
+    "timeout": 30,
     "always_on_top": True,
     "pos_x": None,
     "pos_y": None
@@ -138,7 +138,7 @@ def validate_and_load_config():
         if isinstance(raw.get("interval"), (int, float)):
             cfg["interval"] = max(15, min(3600, int(raw["interval"])))
         if isinstance(raw.get("timeout"), (int, float)):
-            cfg["timeout"] = max(5, min(60, int(raw["timeout"])))
+            cfg["timeout"] = max(5, min(120, int(raw["timeout"])))
         if isinstance(raw.get("pos_x"), int) and isinstance(raw.get("pos_y"), int):
             cfg["pos_x"] = raw["pos_x"]
             cfg["pos_y"] = raw["pos_y"]
@@ -214,6 +214,8 @@ def format_reset_time(rst_str, mode="relative", base_ts=None):
             target_dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             if target_dt.tzinfo:
                 target_dt = target_dt.astimezone()
+            if target_dt.year < 2000:
+                return "--"
         except (ValueError, OverflowError):
             return s
     else:
@@ -405,7 +407,97 @@ def _parse_codex_json(stdout, res):
         return
 
 
-def fetch_quotas(timeout_sec=15):
+def _parse_agy_usage_json(stdout, res):
+    """Parse `agy -p /usage --output-format json` quota summary output."""
+    doc = json.loads(stdout)
+    if not isinstance(doc, dict) or doc.get("status") != "SUCCESS":
+        return
+    cmd = doc.get("command") or {}
+    if not isinstance(cmd, dict) or cmd.get("name") != "usage":
+        return
+    data = cmd.get("data") or {}
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return
+
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        g_name = str(group.get("name") or group.get("display_name") or "").strip()
+        buckets = group.get("buckets") or []
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict) or bucket.get("disabled"):
+                continue
+            b_id = str(bucket.get("id") or bucket.get("bucket_id") or "").strip()
+            b_name = str(bucket.get("name") or bucket.get("display_name") or "").strip()
+            b_win = str(bucket.get("window") or "").strip()
+
+            frac = bucket.get("remaining_fraction")
+            if frac is None and isinstance(bucket.get("remaining"), dict):
+                frac = bucket["remaining"].get("remaining_fraction")
+            if not isinstance(frac, (int, float)) or isinstance(frac, bool) or not math.isfinite(frac):
+                continue
+            pct = max(0.0, min(100.0, float(frac) * 100.0))
+
+            scope_text = f"{g_name} {b_id} {b_name}".lower()
+            target = "agy_c" if ("claude" in scope_text or "gpt" in scope_text or "3p" in scope_text) else "agy_g"
+            win_text = f"{b_win} {b_id} {b_name}".lower()
+            is_weekly = "week" in win_text or "7d" in win_text or "7-day" in win_text
+            slot_key = "p2" if is_weekly else "p1"
+            default_lbl = "周" if is_weekly else "5h"
+
+            rst_raw = bucket.get("reset_time")
+            rst_val = "--"
+            if isinstance(rst_raw, str):
+                rst_s = rst_raw.strip()
+                if rst_s and not rst_s.startswith("1970-01-01"):
+                    rst_val = rst_s
+
+            slot = res[target]
+            slot["ok"] = True
+            if slot[slot_key] is None:
+                slot[slot_key] = pct
+                slot[f"{slot_key}_label"] = infer_period_label(b_win or b_name or b_id, default_lbl)
+                slot[f"{slot_key}_rst"] = rst_val
+            else:
+                label = b_name or b_id or default_lbl
+                slot["extras"].append(f"{label}: {pct:g}%")
+
+
+def _run_agy_usage_fallback(res, timeout_sec):
+    """Query `agy -p /usage --output-format json` directly in a headless, update-safe sandbox."""
+    agy_bin = os.environ.get("QUOTA_PILL_AGY") or shutil.which("agy")
+    if not agy_bin or not os.path.isfile(agy_bin) or not os.access(agy_bin, os.X_OK):
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="quota-pill-agy-") as tmp_dir:
+        for shim in ("xdg-open", "open"):
+            shim_path = os.path.join(tmp_dir, shim)
+            with open(shim_path, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(shim_path, 0o700)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{tmp_dir}:{env.get('PATH', '')}"
+        env["BROWSER"] = os.path.join(tmp_dir, "xdg-open")
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+
+        cli = subprocess.run(
+            [agy_bin, "-p", "/usage", "--output-format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            cwd=tmp_dir,
+            env=env,
+        )
+        if cli.returncode == 0 and (cli.stdout or "").strip():
+            _parse_agy_usage_json(cli.stdout, res)
+    return any(res[k]["ok"] for k in ("agy_g", "agy_c"))
+
+
+def fetch_quotas(timeout_sec=30):
     """Fetch both sources without changing the user's CodexBar provider settings."""
     res = {
         "codex": make_empty_slot("5h", "周"),
@@ -413,25 +505,36 @@ def fetch_quotas(timeout_sec=15):
         "agy_c": make_empty_slot("5h", "周")
     }
     bin_path = os.environ.get("QUOTA_PILL_CODEXBAR") or shutil.which("codexbar")
-    if not bin_path or not os.path.isfile(bin_path) or not os.access(bin_path, os.X_OK):
+    agy_bin = os.environ.get("QUOTA_PILL_AGY") or shutil.which("agy")
+    has_codexbar = bool(bin_path and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK))
+    has_agy = bool(agy_bin and os.path.isfile(agy_bin) and os.access(agy_bin, os.X_OK))
+
+    if not has_codexbar and not has_agy:
         for k in res:
             res[k]["err"] = "未找到 codexbar，请先安装官方 CLI"
         return res
 
-    def run_provider(provider, fmt):
+    agy_timeout = max(int(timeout_sec), 30)
+    cli_env = os.environ.copy()
+    cli_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+
+    def run_provider(provider, fmt, run_timeout):
         args = [bin_path, "usage", "--provider", provider, "--format", fmt]
         if fmt == "text":
             args.append("--no-color")
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout_sec)
+        return subprocess.run(args, capture_output=True, text=True, timeout=run_timeout, env=cli_env)
 
     def process_codex():
+        if not has_codexbar:
+            res["codex"]["err"] = "未找到 codexbar，请先安装官方 CLI"
+            return
         try:
-            cli = run_provider("codex", "json")
+            cli = run_provider("codex", "json", timeout_sec)
             if cli.returncode == 0 and cli.stdout.strip():
                 _parse_codex_json(cli.stdout, res)
             if not res["codex"]["ok"]:
                 # Older CLI versions may not support the JSON schema.
-                cli = run_provider("codex", "text")
+                cli = run_provider("codex", "text", timeout_sec)
                 parse_text_output(strip_ansi(cli.stdout or ""), res)
             if not res["codex"]["ok"]:
                 res["codex"]["err"] = "Codex 额度不可用（检查登录状态或 CLI 版本）"
@@ -443,14 +546,17 @@ def fetch_quotas(timeout_sec=15):
 
     def process_antigravity():
         try:
-            cli = run_provider("antigravity", "text")
-            parse_text_output(strip_ansi(cli.stdout or ""), res)
+            if has_codexbar:
+                cli = run_provider("antigravity", "text", agy_timeout)
+                parse_text_output(strip_ansi(cli.stdout or ""), res)
+            if not any(res[k]["ok"] for k in ("agy_g", "agy_c")):
+                _run_agy_usage_fallback(res, agy_timeout)
             if not any(res[k]["ok"] for k in ("agy_g", "agy_c")):
                 for k in ("agy_g", "agy_c"):
-                    res[k]["err"] = "Antigravity 额度不可用（检查客户端与 CLI 输出）"
+                    res[k]["err"] = "Antigravity 额度不可用（请安装并登录 agy CLI 或更新 codexbar）"
         except subprocess.TimeoutExpired:
             for k in ("agy_g", "agy_c"):
-                res[k]["err"] = f"Antigravity 刷新超时（{timeout_sec}s）"
+                res[k]["err"] = f"Antigravity 刷新超时（{agy_timeout}s）"
         except Exception as exc:
             log_msg("WARN", f"Antigravity query failed: {type(exc).__name__}")
             for k in ("agy_g", "agy_c"):
@@ -836,7 +942,7 @@ class QuotaPill(Gtk.Window):
         if self.is_fetching:
             return True
         self.is_fetching = True
-        timeout_sec = self.cfg.get("timeout", 15)
+        timeout_sec = self.cfg.get("timeout", 30)
 
         def worker():
             fresh = fetch_quotas(timeout_sec=timeout_sec)

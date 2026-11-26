@@ -58,6 +58,7 @@ cd quota-pill
 ./install.sh --no-autostart # 不启用登录自启动
 ./install.sh --no-start     # 安装完不立即启动
 ./install.sh --skip-deps    # 已自行准备 GTK3/Cairo 环境时跳过依赖安装
+./install.sh --update-cli   # 升级本地 CodexBar CLI 到官方最新版本
 ```
 
 **账号/额度准备：** 先使用对应客户端完成登录，并确认本机 CodexBar CLI 能够读取所需额度：
@@ -99,11 +100,11 @@ codexbar usage --provider antigravity --no-color
 
 **启动无界面：** 确保正在图形会话中，并且已安装 GTK3、Cairo 与 XWayland；参见 `~/.cache/quota-pill/startup.log`。
 
-**额度显示 `--`：** 首先运行上面的两条 `codexbar usage` 命令，检查上游是否返回数据；再检查 `~/.cache/quota-pill/quota-pill.log`。部分额度无法获取并不意味着额度耗尽。
+**额度显示 `--`：** 首先运行上面的两条 `codexbar usage` 命令，检查上游是否返回数据；再检查 `~/.cache/quota-pill/quota-pill.log`。部分额度无法获取并不意味着额度耗尽。如果使用的是 Antigravity 2.34+ 桌面版且提示 `Plan: Offline` / `CSRF token not found`，请安装官方 `agy` CLI（`curl -fsSL https://antigravity.google/cli/install.sh | bash` 并完成登录）以及升级 CodexBar CLI（`./install.sh --update-cli`）。
 
 **Wayland 窗口无法置顶：** XWayland / GNOME 对独立浮动窗口的管理因环境而异；这不是 GNOME Shell 扩展，也不会修改顶栏进程。
 
-**升级：** 拉取本仓库的更新后再次运行 `./install.sh`。脚本不会重写你的 CodexBar provider 配置。
+**升级：** 拉取本仓库的更新后再次运行 `./install.sh`（需要顺便升级 CodexBar CLI 时可加 `--update-cli`）。脚本不会重写你的 CodexBar provider 配置。
 
 ## 项目文件
 

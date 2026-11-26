@@ -11,14 +11,16 @@ AUTOSTART_FILE="$AUTOSTART_DIR/quota-pill.desktop"
 START=1
 AUTOSTART=1
 SKIP_DEPS=0
+UPDATE_CLI=0
 
 for arg in "$@"; do
     case "$arg" in
         --no-start) START=0 ;;
         --no-autostart) AUTOSTART=0 ;;
         --skip-deps) SKIP_DEPS=1 ;; # for offline packaging checks / preinstalled dependencies
+        --update-cli) UPDATE_CLI=1 ;;
         -h|--help)
-            printf '%s\n' '用法: ./install.sh [--no-start] [--no-autostart] [--skip-deps]'
+            printf '%s\n' '用法: ./install.sh [--no-start] [--no-autostart] [--skip-deps] [--update-cli]'
             exit 0 ;;
         *) echo "未知参数: $arg" >&2; exit 2 ;;
     esac
@@ -55,6 +57,7 @@ fi
 mkdir -p "$BIN_DIR" "$CACHE_DIR" "$AUTOSTART_DIR"
 
 install_official_cli() (
+    local mode="${1:-install}"
     local arch tag filename archive checksum tmp
     arch="$(uname -m)"
     case "$arch" in
@@ -104,21 +107,35 @@ PY
     if [[ ! -e "$CLI_DIR/codexbar" ]]; then
         ln -s CodexBarCLI "$CLI_DIR/codexbar"
     fi
-    if [[ -e "$BIN_DIR/codexbar" || -L "$BIN_DIR/codexbar" ]]; then
-        echo '已有 ~/.local/bin/codexbar，拒绝覆盖现有文件。' >&2
-        exit 1
+    printf '%s\n' "${tag#v}" > "$CLI_DIR/VERSION"
+    if [[ "$mode" == "update" ]]; then
+        if [[ -L "$BIN_DIR/codexbar" && "$(readlink "$BIN_DIR/codexbar")" == *"/lib/codexbar-cli/"* ]]; then
+            ln -sfn "$CLI_DIR/codexbar" "$BIN_DIR/codexbar"
+        elif [[ ! -e "$BIN_DIR/codexbar" && ! -L "$BIN_DIR/codexbar" ]]; then
+            ln -s "$CLI_DIR/codexbar" "$BIN_DIR/codexbar"
+        else
+            echo '检测到非本工具安装的 ~/.local/bin/codexbar，已更新 ~/.local/lib/codexbar-cli 但未覆盖现有符号链接/文件。' >&2
+        fi
+    else
+        if [[ -e "$BIN_DIR/codexbar" || -L "$BIN_DIR/codexbar" ]]; then
+            echo '已有 ~/.local/bin/codexbar，拒绝覆盖现有文件。' >&2
+            exit 1
+        fi
+        ln -s "$CLI_DIR/codexbar" "$BIN_DIR/codexbar"
     fi
-    ln -s "$CLI_DIR/codexbar" "$BIN_DIR/codexbar"
-    "$BIN_DIR/codexbar" --version
+    "$CLI_DIR/codexbar" --version
 )
 
-if command -v codexbar >/dev/null 2>&1; then
+if (( UPDATE_CLI )); then
+    echo '检查并升级官方 CodexBar CLI…'
+    install_official_cli update
+elif command -v codexbar >/dev/null 2>&1; then
     echo "使用现有 CodexBar CLI: $(command -v codexbar)"
 elif [[ -x "$BIN_DIR/codexbar" ]]; then
     echo "使用现有 CodexBar CLI: $BIN_DIR/codexbar"
 else
     echo '未发现 CodexBar CLI，安装官方发行包（不使用第三方脚本）…'
-    install_official_cli
+    install_official_cli install
 fi
 
 # Only install QuotaPill's own files. Do not change ~/.codexbar/config.json.
