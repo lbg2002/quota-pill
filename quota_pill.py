@@ -4,7 +4,10 @@ import sys
 
 # 必须在导入任何 gi / Gtk 模块之前设置 GDK_BACKEND，确保在 Wayland 下走 XWayland 实现可靠置顶与拖拽
 os.environ["GDK_BACKEND"] = "x11"
-os.environ["PATH"] = f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin:/bin:{os.environ.get('PATH', '')}"
+os.environ["PATH"] = (
+    f"{os.path.expanduser('~/.local/bin')}:{os.path.expanduser('~/.gemini/bin')}:"
+    f"/usr/local/bin:/usr/bin:/bin:{os.environ.get('PATH', '')}"
+)
 
 import re
 import json
@@ -466,10 +469,23 @@ def _parse_agy_usage_json(stdout, res):
                 slot["extras"].append(f"{label}: {pct:g}%")
 
 
+def _find_agy_binary():
+    candidates = [
+        os.environ.get("QUOTA_PILL_AGY"),
+        shutil.which("agy"),
+        os.path.expanduser("~/.gemini/bin/agy"),
+        os.path.expanduser("~/.local/bin/agy"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
 def _run_agy_usage_fallback(res, timeout_sec):
     """Query `agy -p /usage --output-format json` directly in a headless, update-safe sandbox."""
-    agy_bin = os.environ.get("QUOTA_PILL_AGY") or shutil.which("agy")
-    if not agy_bin or not os.path.isfile(agy_bin) or not os.access(agy_bin, os.X_OK):
+    agy_bin = _find_agy_binary()
+    if not agy_bin:
         return False
 
     with tempfile.TemporaryDirectory(prefix="quota-pill-agy-") as tmp_dir:
@@ -505,9 +521,9 @@ def fetch_quotas(timeout_sec=30):
         "agy_c": make_empty_slot("5h", "周")
     }
     bin_path = os.environ.get("QUOTA_PILL_CODEXBAR") or shutil.which("codexbar")
-    agy_bin = os.environ.get("QUOTA_PILL_AGY") or shutil.which("agy")
+    agy_bin = _find_agy_binary()
     has_codexbar = bool(bin_path and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK))
-    has_agy = bool(agy_bin and os.path.isfile(agy_bin) and os.access(agy_bin, os.X_OK))
+    has_agy = bool(agy_bin)
 
     if not has_codexbar and not has_agy:
         for k in res:

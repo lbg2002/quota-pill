@@ -68,8 +68,10 @@ install_official_cli() (
     command -v tar >/dev/null || { echo '缺少 tar，请先安装。' >&2; exit 1; }
     tmp="$(mktemp -d)"
     trap 'rm -rf -- "$tmp"' EXIT
-    curl -fsSL --retry 2 'https://api.github.com/repos/steipete/CodexBar/releases/latest' -o "$tmp/release.json"
-    tag="$(python3 - "$tmp/release.json" <<'PY'
+    local tag=""
+    local filename=""
+    if curl -fsSL --retry 2 'https://api.github.com/repos/steipete/CodexBar/releases/latest' -o "$tmp/release.json" 2>/dev/null; then
+        tag="$(python3 - "$tmp/release.json" <<'PY'
 import json,sys,re
 v=json.load(open(sys.argv[1],encoding='utf-8'))['tag_name']
 if not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.]+)?',v):
@@ -77,9 +79,9 @@ if not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.]+)?',v):
 print(v)
 PY
 )"
-    filename="CodexBarCLI-${tag}-linux-${arch}.tar.gz"
-    # Exact filename prevents accidentally selecting the musl build.
-    if ! python3 - "$tmp/release.json" "$filename" <<'PY'
+        filename="CodexBarCLI-${tag}-linux-${arch}.tar.gz"
+        # Exact filename prevents accidentally selecting the musl build.
+        if ! python3 - "$tmp/release.json" "$filename" <<'PY'
 import json,sys
 obj=json.load(open(sys.argv[1]))
 assets={a.get('name','') for a in obj.get('assets', [])}
@@ -87,9 +89,27 @@ name=sys.argv[2]
 if name not in assets or f'{name}.sha256' not in assets:
     raise SystemExit('Official glibc CLI or checksum asset missing')
 PY
-    then
-        echo '未找到官方 Linux CLI 资源。请手动安装 CodexBar CLI 后重试。' >&2
-        exit 1
+        then
+            echo '未找到官方 Linux CLI 资源。请手动安装 CodexBar CLI 后重试。' >&2
+            exit 1
+        fi
+    else
+        echo 'GitHub API 访问受限，改用发布页重定向解析最新版本…' >&2
+        local effective_url
+        effective_url="$(curl -fsSLI --retry 2 -o /dev/null -w '%{url_effective}' 'https://github.com/steipete/CodexBar/releases/latest')"
+        tag="$(python3 - "$effective_url" <<'PY'
+import sys,re
+url=sys.argv[1].strip()
+m=re.search(r'/releases/tag/([^/?#]+)$', url)
+if not m:
+    raise SystemExit(f'Cannot parse tag from redirect URL: {url}')
+v=m.group(1)
+if not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.]+)?', v):
+    raise SystemExit(f'Unexpected release tag: {v}')
+print(v)
+PY
+)"
+        filename="CodexBarCLI-${tag}-linux-${arch}.tar.gz"
     fi
     archive="$tmp/$filename"
     checksum="$tmp/$filename.sha256"

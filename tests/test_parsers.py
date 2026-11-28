@@ -2,16 +2,20 @@
 import ast
 import json
 import math
+import os
 import re
+import shutil
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 # Extract only UI-independent functions to allow CI without system GTK packages.
 MODULE = ast.parse((Path(__file__).resolve().parents[1] / "quota_pill.py").read_text(encoding="utf-8"))
-PURE = {"make_empty_slot", "parse_pct_value", "parse_text_output", "infer_period_label", "_parse_codex_json", "_parse_agy_usage_json", "format_reset_time"}
+PURE = {"make_empty_slot", "parse_pct_value", "parse_text_output", "infer_period_label", "_parse_codex_json", "_parse_agy_usage_json", "_find_agy_binary", "format_reset_time"}
 nodes = [n for n in MODULE.body if isinstance(n, ast.FunctionDef) and n.name in PURE]
-namespace = {"json": json, "math": math, "re": re, "datetime": datetime, "timedelta": timedelta}
+namespace = {"json": json, "math": math, "os": os, "re": re, "shutil": shutil, "datetime": datetime, "timedelta": timedelta}
 exec(compile(ast.Module(body=nodes, type_ignores=[]), "quota_pill.py", "exec"), namespace)
 
 
@@ -131,6 +135,31 @@ Note: Live Antigravity usage is unavailable; showing offline data.
         self.assertRegex(fmt("2026-11-11T20:00:00Z", "abs_smart"), r"\d{2}:\d{2}|\d{2}-\d{2} \d{2}:\d{2}")
         self.assertEqual(fmt("1970-01-01T00:00:00Z", "abs_smart"), "--")
         self.assertEqual(fmt("--", "relative"), "--")
+
+    def test_find_agy_binary_fallback(self):
+        find_agy = namespace["_find_agy_binary"]
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini_bin = Path(tmp) / ".gemini" / "bin"
+            gemini_bin.mkdir(parents=True)
+            agy_path = gemini_bin / "agy"
+            agy_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            agy_path.chmod(0o755)
+
+            override_bin = Path(tmp) / "custom-agy"
+            override_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            override_bin.chmod(0o755)
+
+            with mock.patch.dict(os.environ, {"HOME": tmp}, clear=False):
+                os.environ.pop("QUOTA_PILL_AGY", None)
+                with mock.patch("shutil.which", return_value=None):
+                    self.assertEqual(find_agy(), str(agy_path))
+
+                os.environ["QUOTA_PILL_AGY"] = str(override_bin)
+                try:
+                    with mock.patch("shutil.which", return_value=None):
+                        self.assertEqual(find_agy(), str(override_bin))
+                finally:
+                    os.environ.pop("QUOTA_PILL_AGY", None)
 
 
 if __name__ == "__main__":
