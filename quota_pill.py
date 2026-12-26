@@ -1,6 +1,14 @@
 #!/usr/bin/python3
 import os
 import sys
+import ast
+import hashlib
+import io
+from pathlib import Path
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 
 # 必须在导入任何 gi / Gtk 模块之前设置 GDK_BACKEND，确保在 Wayland 下走 XWayland 实现可靠置顶与拖拽
 os.environ["GDK_BACKEND"] = "x11"
@@ -25,8 +33,94 @@ from datetime import datetime, timedelta, timezone
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
-from gi.repository import Gtk, Gdk, GLib
+from gi.repository import Gtk, Gdk, GLib, Pango
 import cairo
+
+APP_VERSION = "0.0.0"
+REPO = "lbg2002/quota-pill"
+UPDATE_LIMIT = 1024 * 1024
+
+
+class UpdateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or parsed.netloc not in {
+            "api.github.com", "github.com", "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+        }:
+            raise ValueError("更新地址无效")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_update_bytes(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "QuotaPill/" + APP_VERSION})
+    with urllib.request.build_opener(UpdateRedirect()).open(request, timeout=20) as stream:
+        data = stream.read(UPDATE_LIMIT + 1)
+    if len(data) > UPDATE_LIMIT:
+        raise ValueError("更新文件过大")
+    return data
+
+
+def check_release():
+    try:
+        data = json.loads(fetch_update_bytes(f"https://api.github.com/repos/{REPO}/releases/latest"))
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise ValueError("尚未发布正式版本。") from error
+        raise
+    tag = data["tag_name"]
+    if data.get("draft") or data.get("prerelease") or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError("未找到正式版本。")
+    version = tag[1:]
+    if tuple(map(int, version.split("."))) <= tuple(map(int, APP_VERSION.split("."))):
+        return None
+    name = f"quota-pill-{version}.zip"
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+    notes = data.get("body")
+    notes = notes.strip() if isinstance(notes, str) else ""
+    for asset in data.get("assets", []):
+        digest = asset.get("digest") or ""
+        if (asset.get("name") == name and asset.get("browser_download_url") == url
+                and asset.get("state") == "uploaded" and 0 < asset.get("size", 0) <= UPDATE_LIMIT
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
+            return version, notes, url, digest[7:]
+    return version, notes, None, None
+
+
+def installed_target():
+    target = Path.home() / ".local/bin/quota-pill"
+    if (Path(__file__).absolute() == target and not target.is_symlink()
+            and target.is_file() and target.stat().st_uid == os.getuid()):
+        return target
+    return None
+
+
+def install_release(release):
+    version, _, url, digest = release
+    target = installed_target()
+    if not target or not digest or not url:
+        raise ValueError("无法更新此安装。")
+    blob = fetch_update_bytes(url)
+    if hashlib.sha256(blob).hexdigest() != digest:
+        raise ValueError("安装包校验失败。")
+    # Read only the application. Never extract paths or run installer hooks.
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        if package.namelist() != ["quota_pill.py"] or package.infolist()[0].file_size > UPDATE_LIMIT:
+            raise ValueError("安装包内容无效。")
+        source = package.read("quota_pill.py")
+    tree = ast.parse(source)
+    versions = [node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Constant) and any(
+                    isinstance(t, ast.Name) and t.id == "APP_VERSION" for t in node.targets)]
+    if versions != [version] or not source.startswith(b"#!/usr/bin/python3\n"):
+        raise ValueError("安装包版本不匹配。")
+    compile(tree, "quota_pill.py", "exec")
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        replacement = Path(tmp) / "quota-pill"
+        replacement.write_bytes(source)
+        replacement.chmod(0o755)
+        os.replace(replacement, target)
+
 
 CONFIG_DIR = os.path.expanduser("~/.config/quota-pill")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -1009,6 +1103,77 @@ class QuotaPill(Gtk.Window):
             return True
         return False
 
+    _update_busy = False
+    _update_installed = False
+
+    def _update_task(self, operation, done):
+        self._update_busy = True
+
+        def worker():
+            try:
+                result = operation()
+            except ValueError as error:
+                GLib.idle_add(self._update_message, str(error))
+            except Exception:
+                GLib.idle_add(self._update_message, "更新未完成，请检查网络连接和安装权限后重试。")
+            else:
+                GLib.idle_add(done, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_message(self, text):
+        self._update_busy = False
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, text="软件更新",
+                                   buttons=Gtk.ButtonsType.CLOSE)
+        dialog.format_secondary_text(text)
+        dialog.connect("response", lambda widget, response: widget.destroy())
+        dialog.show_all()
+
+    def _offer_update(self, release):
+        if not release:
+            self._update_message("已是最新版本。")
+            return
+        version, notes, url, digest = release
+        dialog = Gtk.Dialog(title="软件更新", transient_for=self, modal=True,
+                            destroy_with_parent=True)
+        dialog.set_default_size(396, 290)
+        dialog.add_button("稍后", Gtk.ResponseType.CANCEL)
+        box = dialog.get_content_area()
+        box.set_border_width(18)
+        box.set_spacing(14)
+        title = Gtk.Label()
+        title.set_markup(f"<big><b>QuotaPill {version}</b></big>")
+        box.pack_start(title, False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body = Gtk.Label(label=notes or "此版本未提供更新说明。", xalign=0, yalign=0,
+                         wrap=True, selectable=True, max_width_chars=44)
+        body.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        scroll.add(body)
+        box.pack_start(scroll, True, True, 0)
+        supported = bool(url and digest and installed_target())
+        if supported:
+            button = dialog.add_button("立即更新", Gtk.ResponseType.ACCEPT)
+            button.get_style_context().add_class("suggested-action")
+            hint = "更新将在下次启动时生效。"
+        else:
+            hint = "此版本暂无可验证的安装包。" if not url else "仅支持更新已安装的用户副本。"
+        box.pack_start(Gtk.Label(label=hint), False, False, 0)
+
+        def respond(widget, response):
+            widget.destroy()
+            if supported and response == Gtk.ResponseType.ACCEPT:
+                self._update_task(lambda: install_release(release), self._finish_update)
+            else:
+                self._update_busy = False
+
+        dialog.connect("response", respond)
+        dialog.show_all()
+
+    def _finish_update(self, result):
+        self._update_installed = True
+        self._update_message("更新已安装，重新打开 QuotaPill 即可使用。")
+
     def build_menu(self):
         menu = Gtk.Menu()
 
@@ -1163,6 +1328,14 @@ class QuotaPill(Gtk.Window):
         item_ref = Gtk.MenuItem(label="🔄 立即刷新额度")
         item_ref.connect("activate", lambda _: self.refresh_async())
         menu.append(item_ref)
+
+        label = "更新中…" if self._update_busy else "软件更新…"
+        if self._update_installed:
+            label = "重新打开以使用新版本"
+        item_update = Gtk.MenuItem(label=label)
+        item_update.set_sensitive(not (self._update_busy or self._update_installed))
+        item_update.connect("activate", lambda _: self._update_task(check_release, self._offer_update))
+        menu.append(item_update)
 
         item_quit = Gtk.MenuItem(label="❌ 退出胶囊挂件")
         item_quit.connect("activate", Gtk.main_quit)

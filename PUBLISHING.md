@@ -41,3 +41,17 @@ Tag: `v0.1.0`
 Title: `QuotaPill v0.1.0 — Linux AI Quota Widget`
 
 Release notes: Lightweight GTK3/Cairo quota ring widget for Codex and Antigravity with hover details, customizable ring colors/layouts, safe CLI installer, offline cache, and bilingual docs. The initial release targets Ubuntu/Debian on X11 or XWayland; other desktop environments are not yet verified.
+
+## 软件更新包
+
+开发版使用 0.0.0。发布前将 quota_pill.py 的 APP_VERSION 改为正式版本号，例如 0.1.0。
+在项目根目录运行以下命令，生成只包含应用文件的 ZIP 包。
+
+```bash
+python3 -m zipfile -c quota-pill-0.1.0.zip quota_pill.py
+```
+
+将该文件作为 v0.1.0 正式发布的附件上传，并在 Release 正文写入本次更新说明。
+请核对 GitHub API 返回的 SHA-256 摘要。压缩前后均应小于 1 MiB。
+应用只替换当前用户已安装的 ~/.local/bin/quota-pill，下次启动生效。
+更新过程不会执行下载的脚本，也不会修改 CodexBar、凭据或配置。
