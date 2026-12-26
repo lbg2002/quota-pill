@@ -13,3 +13,14 @@ jobs:
           python3 -m py_compile quota_pill.py
       - name: Run non-GUI parser tests
         run: python3 -m unittest discover -s tests -v
+      - name: Check island placement on an isolated desktop
+        env:
+          QUOTA_ISOLATED_TEST: '1'
+          NO_AT_BRIDGE: '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-3.0 dbus-x11 xvfb xauth
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -m700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/smoke_island.py

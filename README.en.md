@@ -6,6 +6,7 @@ A lightweight floating **AI quota ring widget for Linux**. Displays remaining qu
 
 ## Features
 
+- Optional Liquid Shell placement under the layout menu. The pill stays visible until the island accepts it and returns on disconnect. Switch subscriptions, refresh or restore the original floating window from the card. No extra polling. Only enabled quota summaries are shared on the session bus.
 - Four layouts, compact/mini scales, 16 color presets plus custom color chooser.
 - Independently customizable pill/card opacity, low-quota warning, always-on-top toggle.
 - Selectable refresh interval (30–600 seconds) and last-known-good offline cache.

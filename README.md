@@ -12,6 +12,7 @@
 
 - **额度圆环**：显示 Codex、Antigravity Gemini、Antigravity Claude/GPT；分别显示当前窗口和周窗口（存在时）。
 - **完整悬停详情**：剩余额度、配额重置时间、Codex 重置次数（上游提供时）。
+- **收起到灵动岛**：紧凑显示各订阅额度，展开后可切换订阅、刷新、还原悬浮窗。
 - **四种排列**：顶栏横排、多列、逐订阅横排、单列竖排。
 - **两种尺寸**：紧凑版和超迷你版；迷你顶栏模式是**浮动覆盖**，不是 GNOME Shell 原生扩展。
 - **外观自定义**：16 种预设颜色、自定义系统色轮、胶囊和详情卡透明度、20% 低额度提醒。
@@ -80,6 +81,12 @@ codexbar usage --provider antigravity --no-color
 
 **左键拖动**胶囊；**鼠标悬停**查看完整数据；**右键**打开设置菜单。配置自动保存在 `~/.config/quota-pill/config.json`。
 
+### 收起到灵动岛
+
+右键胶囊，选择「摆放与排列方式 → 收起到灵动岛」。需要 [Liquid Shell](https://github.com/lbg2002/liquid-glass-studio) 启用灵动岛和 D-Bus 接口。连接不可用时仍显示桌面胶囊，重连成功后自动收起。取消勾选或在岛内点击「还原悬浮窗」即可恢复原排列和位置。
+
+收起时 G、C、Cx 分别代表 Gemini、Claude/GPT 和 Codex 的短周期剩余额度，≈ 表示缓存，-- 表示未知。展开后点击「切换订阅」可查看各自的两个周期。沿用原刷新间隔，无额外轮询。仅向本机会话总线发送已启用订阅的摘要，不发送账号、凭据或原始错误信息。共享桌面时请留意额度可见性。
+
 **额度含义：** 圆环展示 **剩余额度百分比**（不是已使用百分比），`0%` 为耗尽，`--` 表示未知/不可用。Codex 优先使用 CLI 的 JSON 输出并转换 `usedPercent → remainingPercent`；Antigravity 当前采用 CLI 文本格式解析，升级上游后如发生格式变化可能需要调整。
 
 **时间格式：** 可以在右键菜单中选择相对时间、绝对 `HH:MM` 或跨天含日期。JSON 的 `resetsAt` 时间戳按本机时区展示；文本源缺少可计算时间时保留原文。
@@ -104,7 +111,7 @@ codexbar usage --provider antigravity --no-color
 
 **Wayland 窗口无法置顶：** XWayland / GNOME 对独立浮动窗口的管理因环境而异；这不是 GNOME Shell 扩展，也不会修改顶栏进程。
 
-**升级：** 拉取本仓库的更新后再次运行 `./install.sh`（需要顺便升级 CodexBar CLI 时可加 `--update-cli`）。脚本不会重写你的 CodexBar provider 配置。
+**升级：** 右键选择「软件更新」可检查正式版，查看说明后确认更新。也可拉取本仓库的更新后再次运行 `./install.sh`（需要顺便升级 CodexBar CLI 时可加 `--update-cli`）。脚本不会重写你的 CodexBar provider 配置。
 
 ## 项目文件
 

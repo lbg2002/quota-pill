@@ -33,7 +33,7 @@ from datetime import datetime, timedelta, timezone
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
-from gi.repository import Gtk, Gdk, GLib, Pango
+from gi.repository import Gtk, Gdk, GLib, Pango, Gio
 import cairo
 
 APP_VERSION = "0.0.0"
@@ -169,6 +169,7 @@ DEFAULT_CONFIG = {
     "interval": 60,
     "timeout": 30,
     "always_on_top": True,
+    "island": False,
     "pos_x": None,
     "pos_y": None
 }
@@ -218,7 +219,7 @@ def validate_and_load_config():
                 if isinstance(val, str) and re.match(r"^#[0-9a-fA-F]{6}$", val):
                     cfg["colors"][k] = val
 
-        for bool_k in ("low_quota_warn", "always_on_top"):
+        for bool_k in ("low_quota_warn", "always_on_top", "island"):
             if isinstance(raw.get(bool_k), bool):
                 cfg[bool_k] = raw[bool_k]
 
@@ -734,6 +735,173 @@ class WindowPositioner:
         return nx, ny
 
 
+def island_payload(cfg, data, providers, selected):
+    """Expose only the enabled providers' remaining percentages, never raw CLI output."""
+    def number(value):
+        if type(value) in (float, int) and 0 <= value <= 100:
+            return value
+        return None
+
+    def percent(value):
+        return "--" if value is None else f"{value:.1f}".removesuffix(".0") + "%"
+
+    def period(key, fallback):
+        label = slot.get(key)
+        return label if isinstance(label, str) and re.fullmatch(r"(?:[0-9]{1,3}[hd]|日|周)", label) else fallback
+
+    def summary(pid):
+        item = data[pid]
+        short = PROVIDER_META[pid]["badge"]
+        value = number(item.get("p1"))
+        return f"{short} {'≈' if item.get('stale') and value is not None else ''}{percent(value)}"
+
+    pid = selected if selected in providers else providers[0]
+    slot = data[pid]
+    first, second = (number(slot.get(key)) for key in ("p1", "p2"))
+    low = cfg["low_quota_warn"] and not slot.get("stale") and any(
+        v is not None and v < 20 for v in (first, second))
+    actions = [{"id": "refresh", "label": "刷新"}, {"id": "restore", "label": "还原悬浮窗"}]
+    if len(providers) > 1:
+        actions.insert(0, {"id": "next", "label": "切换订阅"})
+    return {
+        "kind": "status", "silent": True, "priority": 10,
+        "sourceLabel": "额度胶囊", "iconName": "speedometer-symbolic",
+        "accentHex": "#FF625B" if low else cfg["colors"][pid],
+        "lyric": "  ·  ".join(summary(key) for key in providers),
+        "title": PROVIDER_META[pid]["name"] + (" · 缓存" if slot.get("stale") else ""),
+        "subtitle": (f"剩余  {period('p1_label', '5h')}  {percent(first)}    "
+                     f"{period('p2_label', '周')}  {percent(second)}"),
+        "actions": actions,
+    }
+
+
+class IslandPlacement:
+    NAME = "io.github.lbg2002.LiquidShell"
+    PATH = "/io/github/lbg2002/LiquidShell/Island"
+    IFACE = NAME + ".Island"
+    APP = "io.github.lbg2002.QuotaPill"
+
+    def __init__(self, window):
+        self.window = window
+        self.watch = None
+        self.bus = self.owner = None
+        self.subscriptions = []
+        self.selected = None
+        self.generation = 0
+        self.last = None
+        self.pending = False
+        self.connected = False
+
+    def enable(self):
+        if self.watch is None:
+            self.watch = Gio.bus_watch_name(Gio.BusType.SESSION, self.NAME,
+                                            Gio.BusNameWatcherFlags.NONE,
+                                            self._appeared, self._vanished)
+
+    def disable(self):
+        if self.watch is not None:
+            Gio.bus_unwatch_name(self.watch)
+            self.watch = None
+        self._detach(clear=True)
+
+    def _clear(self):
+        if self.bus and self.owner and not self.bus.is_closed():
+            try:
+                self.bus.call(self.owner, self.PATH, self.IFACE, "ClearActivity",
+                              GLib.Variant("(s)", (self.APP,)), None,
+                              Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+            except GLib.Error:
+                pass
+
+    def _detach(self, clear=False):
+        self.generation += 1
+        self.pending = False
+        self.last = None
+        for token in self.subscriptions:
+            self.bus.signal_unsubscribe(token)
+        self.subscriptions.clear()
+        if clear:
+            self._clear()
+        self.bus = self.owner = None
+        self._set_connected(False)
+
+    def _set_connected(self, active):
+        if self.connected != active:
+            self.connected = active
+            self.window.set_island_visible(active)
+
+    def _appeared(self, bus, name, owner):
+        if self.watch is None:
+            return
+        self._detach()
+        self.bus, self.owner = bus, owner
+        for signal_name in ("ActionInvoked", "ActivityDismissed"):
+            self.subscriptions.append(bus.signal_subscribe(
+                owner, self.IFACE, signal_name, self.PATH, self.APP,
+                Gio.DBusSignalFlags.NONE, self._signal))
+        self.publish()
+
+    def _vanished(self, bus, name):
+        self._detach()
+
+    def _signal(self, bus, sender, path, interface, signal_name, args, *_):
+        app, action = args.unpack()
+        if sender != self.owner or app != self.APP:
+            return
+        if signal_name == "ActivityDismissed":
+            if action == "user":
+                self.window.choose_island(False)
+            else:
+                self.generation += 1
+                self.pending = False
+                self.last = None
+                self._set_connected(False)
+            return
+        if action == "restore":
+            self.window.choose_island(False)
+        elif action == "refresh":
+            self.window.refresh_async()
+        elif action == "next":
+            providers = self.window.get_active_providers()
+            index = providers.index(self.selected) if self.selected in providers else 0
+            self.selected = providers[(index + 1) % len(providers)]
+            self.publish()
+
+    def publish(self):
+        if not self.owner or self.pending:
+            return
+        payload = island_payload(self.window.cfg, self.window.data,
+                                 self.window.get_active_providers(), self.selected)
+        if payload == self.last:
+            return
+        generation = self.generation
+        self.pending = True
+
+        def done(bus, result, *_):
+            try:
+                ok, = bus.call_finish(result).unpack()
+            except GLib.Error:
+                ok = False
+            if generation != self.generation:
+                return
+            self.pending = False
+            self.last = payload if ok else None
+            self._set_connected(ok)
+            if ok:
+                self.publish()  # Coalesce any changes made while waiting for the reply.
+            else:
+                self._clear()
+
+        try:
+            self.bus.call(self.owner, self.PATH, self.IFACE, "UpsertActivity",
+                          GLib.Variant("(ss)", (self.APP, json.dumps(payload, ensure_ascii=False))),
+                          GLib.VariantType.new("(b)"), Gio.DBusCallFlags.NO_AUTO_START, 2500, None, done)
+        except GLib.Error:
+            self.pending = False
+            self.last = None
+            self._set_connected(False)
+
+
 class QuotaPill(Gtk.Window):
     def __init__(self):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
@@ -796,13 +964,37 @@ class QuotaPill(Gtk.Window):
         self.connect("motion-notify-event", self.on_mouse_motion)
         self.connect("leave-notify-event", self.on_mouse_leave)
 
+        self.island = IslandPlacement(self)
         self.init_hover_card()
         self.recalc_size()
         self.restore_position()
         self.show_all()
+        if self.cfg["island"]:
+            self.island.enable()
 
         self.refresh_async()
         self.restart_timer()
+
+    def choose_island(self, enabled):
+        self.cfg["island"] = enabled
+        atomic_save_config(self.cfg)
+        if enabled:
+            self.island.enable()
+        else:
+            self.island.disable()
+
+    def set_island_visible(self, active):
+        if active:
+            if self.hover_timer_id:
+                GLib.source_remove(self.hover_timer_id)
+                self.hover_timer_id = None
+            self.hover_visible = False
+            self.tip_win.hide()
+            self.hide()
+        else:
+            self.restore_position()
+            self.show_all()
+            self.apply_topmost()
 
     def apply_topmost(self):
         top = self.cfg.get("always_on_top", True)
@@ -1029,6 +1221,8 @@ class QuotaPill(Gtk.Window):
             self.move(cx, cy)
 
     def on_configure(self, widget, event):
+        if self.island.connected:
+            return False
         x, y = self.get_position()
         if x != self.cfg.get("pos_x") or y != self.cfg.get("pos_y"):
             self.cfg["pos_x"], self.cfg["pos_y"] = x, y
@@ -1087,6 +1281,7 @@ class QuotaPill(Gtk.Window):
                 pass
         self.darea.queue_draw()
         self.refresh_hover_if_open()
+        self.island.publish()
         return False
 
     def on_button_press(self, widget, event):
@@ -1192,6 +1387,15 @@ class QuotaPill(Gtk.Window):
         sub_layout = Gtk.Menu()
         item_layout = Gtk.MenuItem(label="📐 摆放与排列方式")
         item_layout.set_submenu(sub_layout)
+        label = "收起到灵动岛"
+        if self.cfg["island"] and not self.island.connected:
+            label += "（等待连接）"
+        dock = Gtk.CheckMenuItem(label=label)
+        dock.set_active(self.cfg["island"])
+        dock.set_tooltip_text("需要 Liquid Shell 开启灵动岛和 D-Bus 接口。连接后自动收起。")
+        dock.connect("toggled", lambda item: self.choose_island(item.get_active()))
+        sub_layout.append(dock)
+        sub_layout.append(Gtk.SeparatorMenuItem())
         layouts = [
             ("topbar", "一字横排 (配合26px版可嵌入顶栏)"),
             ("columns", "多列紧凑 (同订阅竖放 · 多订阅并排)"),
@@ -1352,9 +1556,12 @@ class QuotaPill(Gtk.Window):
         atomic_save_config(self.cfg)
         self.recalc_size()
         self.refresh_hover_if_open()
+        self.island.publish()
 
     def on_change_layout(self, widget, layout_key):
         if widget.get_active():
+            if self.cfg["island"]:
+                self.choose_island(False)
             self.cfg["layout"] = layout_key
             atomic_save_config(self.cfg)
             self.recalc_size()
@@ -1612,5 +1819,8 @@ if __name__ == "__main__":
     _lock = acquire_single_instance()
     signal.signal(signal.SIGINT, lambda *_: Gtk.main_quit())
     signal.signal(signal.SIGTERM, lambda *_: Gtk.main_quit())
-    QuotaPill()
-    Gtk.main()
+    pill = QuotaPill()
+    try:
+        Gtk.main()
+    finally:
+        pill.island.disable()
